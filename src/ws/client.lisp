@@ -51,83 +51,49 @@
 (defmethod initialize-instance :after ((client client) &key)
   (setf (accept client) (generate-accept (key client))))
 
-(defun read-until-crlf*2 (stream &key (max-header-size 65536))
-  (declare (optimize (speed 3))
-	   (fixnum max-header-size))
-  (let ((total-bytes 0))
-    (declare (fixnum total-bytes))
+(defconstant +max-handshake-response-size+ 65536)
+
+(defun read-until-crlf*2 (stream)
+  (declare (optimize (speed 3)))
+  (let ((size 0))
+    (declare (type fixnum size))
     (with-fast-output (buf)
-      (tagbody
-       read-cr
-         (loop for byte of-type (or (unsigned-byte 8) null) = (read-byte stream nil nil)
-               if byte
-                 do (progn
-                      (incf total-bytes)
-                      (when (> total-bytes max-header-size)
-                        (error 'ws-error :format-control "HTTP handshake response exceeds maximum header size (~D bytes)"
-                                         :format-arguments (list max-header-size)))
-                      (fast-write-byte byte buf))
-               else
-                 do (go eof)
-               until (= byte (char-code #\Return)))
+      (flet ((next-byte ()
+               (let ((byte (read-byte stream nil nil)))
+                 (when byte
+                   (when (= size +max-handshake-response-size+)
+                     (error "WebSocket handshake response is larger than ~D bytes"
+                            +max-handshake-response-size+))
+                   (incf size)
+                   (fast-write-byte (the (unsigned-byte 8) byte) buf))
+                 byte)))
+        (tagbody
+         read-cr
+           (case (next-byte)
+             ((nil) (go eof))
+             (#.(char-code #\Return) (go read-lf))
+             (otherwise (go read-cr)))
 
-       read-lf
-         (let ((next-byte (read-byte stream nil nil)))
-           (unless next-byte
-             (go eof))
-           (incf total-bytes)
-           (when (> total-bytes max-header-size)
-             (error 'ws-error :format-control "HTTP handshake response exceeds maximum header size (~D bytes)"
-                              :format-arguments (list max-header-size)))
-           (locally (declare (type (unsigned-byte 8) next-byte))
-             (cond
-               ((= next-byte (char-code #\Newline))
-                (fast-write-byte next-byte buf)
-                (go read-cr2))
-               ((= next-byte (char-code #\Return))
-                (fast-write-byte next-byte buf)
-                (go read-lf))
-               (T
-                (fast-write-byte next-byte buf)
-                (go read-cr)))))
+         read-lf
+           (case (next-byte)
+             ((nil) (go eof))
+             (#.(char-code #\Newline) (go read-cr2))
+             (#.(char-code #\Return) (go read-lf))
+             (otherwise (go read-cr)))
 
-       read-cr2
-         (let ((next-byte (read-byte stream nil nil)))
-           (unless next-byte
-             (go eof))
-           (incf total-bytes)
-           (when (> total-bytes max-header-size)
-             (error 'ws-error :format-control "HTTP handshake response exceeds maximum header size (~D bytes)"
-                              :format-arguments (list max-header-size)))
-           (locally (declare (type (unsigned-byte 8) next-byte))
-             (cond
-               ((= next-byte (char-code #\Return))
-                (fast-write-byte next-byte buf)
-                (go read-lf2))
-               (T
-                (fast-write-byte next-byte buf)
-                (go read-cr)))))
+         read-cr2
+           (case (next-byte)
+             ((nil) (go eof))
+             (#.(char-code #\Return) (go read-lf2))
+             (otherwise (go read-cr)))
 
-       read-lf2
-         (let ((next-byte (read-byte stream nil nil)))
-           (unless next-byte
-             (go eof))
-           (incf total-bytes)
-           (when (> total-bytes max-header-size)
-             (error 'ws-error :format-control "HTTP handshake response exceeds maximum header size (~D bytes)"
-                              :format-arguments (list max-header-size)))
-           (locally (declare (type (unsigned-byte 8) next-byte))
-             (cond
-               ((= next-byte (char-code #\Newline))
-                (fast-write-byte next-byte buf))
-               ((= next-byte (char-code #\Return))
-                (fast-write-byte next-byte buf)
-                (go read-lf))
-               (T
-                (fast-write-byte next-byte buf)
-                (go read-cr)))))
+         read-lf2
+           (case (next-byte)
+             ((nil #.(char-code #\Newline)) (go eof))
+             (#.(char-code #\Return) (go read-lf))
+             (otherwise (go read-cr)))
 
-       eof))))
+         eof)))))
 
 (defmethod start-connection ((client client) &key (verify t) (ca-path nil))
   (unless (eq (ready-state client) :connecting)
@@ -198,8 +164,14 @@
                        stream)))
 
       (setf (socket client) stream)
-      (send-handshake-request client)
-      (funcall http-parser (read-until-crlf*2 stream))
+      (let ((handshake-done nil))
+        (unwind-protect
+             (progn
+               (send-handshake-request client)
+               (funcall http-parser (read-until-crlf*2 stream))
+               (setf handshake-done t))
+          (unless handshake-done
+            (close stream :abort t))))
       (open-connection client)
       (setf (read-thread client)
             (bt2:make-thread

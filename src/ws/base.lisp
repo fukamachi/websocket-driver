@@ -166,7 +166,6 @@
 (defgeneric close-connection (ws &optional reason code))
 
 (defmethod close-connection :around ((ws ws) &optional reason code)
-  (clrhash (ping-callbacks ws))
   (case (ready-state ws)
     (:connecting
      (setf (ready-state ws) :closed)
@@ -215,28 +214,21 @@
 (defun read-websocket-frame (stream ws)
   (let ((buf (make-array 2 :element-type '(unsigned-byte 8)))
         (extended-buf (make-array 8 :element-type '(unsigned-byte 8)))
-        (read-seq-count 0)
-        (timeout-count 0)
-        (max-consecutive-timeouts 20))
+        (read-seq-count 0))
     (block nil
       (tagbody retry
          (let ((read-bytes (handler-case (read-sequence buf stream)
                              (error (e)
-                               (cond
-                                 ((timeout-error-p e)
-                                  (incf timeout-count)
-                                  (when (or (not (open-stream-p stream))
-                                            (> timeout-count max-consecutive-timeouts))
-                                    (return nil))
-                                  (go retry))
-                                 (t
-                                  (incf read-seq-count)
-                                  (when (or (not (open-stream-p stream))
-                                            (< 1 read-seq-count))
-                                    (return nil))
-                                  (go retry)))))))
-           (setf read-seq-count 0
-                 timeout-count 0)
+                               (unless (timeout-error-p e)
+                                 (incf read-seq-count))
+                               ;; If the stream is already closed or an infinite loop has started,
+                               ;; return nil instead of infinite retry
+                               (when (or (not (open-stream-p stream))
+                                         (< 1 read-seq-count))
+                                 (return nil))
+                               ;; Retry when I/O timeout error
+                               (go retry)))))
+           (setf read-seq-count 0)
            (when (< read-bytes 2)
              (return nil))
 
@@ -258,10 +250,10 @@
              (let ((max-allowed (min (max-length ws)
                                      (ash array-dimension-limit -2))))
                (when (> data-length max-allowed)
-                 (send-close-frame ws
-                                   (format nil "frame payload too large (~D bytes; max ~D)"
-                                           data-length max-allowed)
-                                   (error-code :too-large))
+                 (let ((reason (format nil "frame payload too large (~D bytes; max ~D)"
+                                       data-length max-allowed)))
+                   (emit :error ws reason)
+                   (send-close-frame ws reason (error-code :too-large)))
                  (return nil)))
              (when maskp
                (incf data-length 4))
